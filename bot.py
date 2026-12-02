@@ -3,7 +3,7 @@ import os
 import re
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import feedparser
 import requests
@@ -26,6 +26,7 @@ NEWS_FEEDS = [
 
 ANILIST_URL = "https://graphql.anilist.co"
 TELEGRAM_MAX_LEN = 4000
+IST = timezone(timedelta(hours=5, minutes=30))
 
 
 def clean_html_text(raw_text: str) -> str:
@@ -319,18 +320,95 @@ def handle_trailers() -> str:
     return "\n\n".join(lines)
 
 
+def fetch_airing_schedules(start_ts: int, end_ts: int) -> list[dict]:
+    """Fetch all non-adult anime episodes airing between start_ts and end_ts."""
+    query = """
+    query ($start: Int, $end: Int, $page: Int) {
+      Page(page: $page, perPage: 50) {
+        pageInfo { hasNextPage }
+        airingSchedules(airingAt_greater: $start, airingAt_lesser: $end, sort: TIME) {
+          episode
+          airingAt
+          media {
+            title { english romaji }
+            format
+            averageScore
+            popularity
+            isAdult
+            siteUrl
+          }
+        }
+      }
+    }
+    """
+    schedules = []
+    page = 1
+    while page <= 3:
+        try:
+            res = requests.post(
+                ANILIST_URL,
+                json={"query": query, "variables": {"start": start_ts, "end": end_ts, "page": page}},
+                timeout=12,
+            )
+            page_data = res.json().get("data", {}).get("Page", {})
+            batch = page_data.get("airingSchedules", [])
+            schedules.extend(
+                s for s in batch if s.get("media") and not s["media"].get("isAdult")
+            )
+            if not page_data.get("pageInfo", {}).get("hasNextPage"):
+                break
+            page += 1
+        except Exception as e:
+            print(f"⚠️ AniList airingSchedules error: {e}")
+            break
+    return schedules
+
+
+def handle_today(arg: str = "") -> str:
+    now_ist = datetime.now(IST)
+    target_day = now_ist
+    label = "Today's"
+    if arg.lower().strip() == "tomorrow":
+        target_day = now_ist + timedelta(days=1)
+        label = "Tomorrow's"
+
+    start_ist = target_day.replace(hour=0, minute=0, second=0, microsecond=0)
+    end_ist = start_ist + timedelta(days=1)
+    schedules = fetch_airing_schedules(int(start_ist.timestamp()), int(end_ist.timestamp()))
+
+    if not schedules:
+        return f"📅 No anime episodes scheduled for {start_ist.strftime('%b %d, %Y')} (IST)."
+
+    now_ts = int(now_ist.timestamp())
+    lines = [f"📅 <b>{label} Airing Anime ({start_ist.strftime('%b %d, %Y')})</b>\n"]
+    for item in schedules:
+        m = item["media"]
+        title = m["title"]["english"] or m["title"]["romaji"]
+        ep = item["episode"]
+        air_ts = item["airingAt"]
+        air_str = datetime.fromtimestamp(air_ts, tz=IST).strftime("%I:%M %p IST")
+        status_icon = "✅ Aired" if air_ts <= now_ts else "⏰ Upcoming"
+        score = f" • ⭐ {m['averageScore']}%" if m.get("averageScore") else ""
+        lines.append(
+            f"• <a href=\"{html.escape(m['siteUrl'])}\"><b>{html.escape(title)}</b></a> — <b>Ep {ep}</b>{score}\n"
+            f"  🕒 {air_str} ({status_icon})"
+        )
+    return "\n\n".join(lines)
+
+
 def handle_airing() -> str:
-    shows = fetch_anilist_list(status="RELEASING", sort="TRENDING_DESC", per_page=10)
+    # Fetch top 20 by popularity so major hits (e.g., Black Clover, One Piece) are never missed
+    shows = fetch_anilist_list(status="RELEASING", sort="POPULARITY_DESC", per_page=20)
     if not shows:
         return "📺 Could not fetch currently airing anime from AniList."
 
-    lines = ["📺 <b>Currently Airing Trending Anime</b>\n"]
+    lines = ["📺 <b>Currently Airing Popular Anime (Top 20)</b>\n"]
     for s in shows:
         title = s["title"]["english"] or s["title"]["romaji"]
         score = f"⭐ {s['averageScore']}%" if s.get("averageScore") else "⭐ N/A"
         next_ep = s.get("nextAiringEpisode")
         if next_ep:
-            air_dt = datetime.fromtimestamp(next_ep["airingAt"], tz=timezone.utc).strftime("%b %d, %H:%M UTC")
+            air_dt = datetime.fromtimestamp(next_ep["airingAt"], tz=IST).strftime("%b %d, %I:%M %p IST")
             ep_info = f"Next: Ep {next_ep['episode']} ({air_dt})"
         else:
             ep_info = "Schedule TBA"
@@ -376,6 +454,50 @@ def handle_trending() -> str:
     return "\n\n".join(lines)
 
 
+
+def handle_masala(query: str = "") -> str:
+    """Fetch and rank controversial, spicy, and viral anime news for YouTube videos."""
+    articles = fetch_rss_news(limit_per_source=25, keyword=query)
+    if not articles:
+        return "🌶️ No anime news items found right now to mine for masala stories."
+
+    spicy_keywords = (
+        "ai ", "ai-", "controversy", "backlash", "boycott", "lawsuit", "arrest",
+        "delay", "hiatus", "cancel", "live-action", "divorce", "dies", "scandal",
+        "leak", "ban", "censor", "remake", "reboot", "sequel", "final",
+        "crossover", "mappa", "ufotable", "netflix", "crunchyroll", "shonen jump",
+        "record", "viral", "resumes", "announces", "trailer", "season 2", "season 3"
+    )
+
+    def spice_score(article: dict) -> int:
+        blob = f"{article['title']} {article['summary']}".lower()
+        return sum(1 for k in spicy_keywords if k in blob)
+
+    ranked = sorted(articles, key=spice_score, reverse=True)[:30]
+    raw_news = [
+        f"- [{a['source']}] {a['title']} | {a['summary']} | URL: {a['link']}"
+        for a in ranked
+    ]
+
+    prompt = f"""
+You are a YouTube Anime News &amp; Drama Strategist helping a creator pick high-CTR "masala" (spicy, controversial, viral, or hype) stories for YouTube videos and Shorts.
+Review the verified headlines below{f' filtered for "{query}"' if query else ''} and pick the TOP 6–8 spiciest, most debate-worthy, or viral stories.
+
+Formatting rules:
+- Use ONLY Telegram HTML tags (<b>, <i>, <a href="...">). Do NOT use Markdown (** or # or []()).
+- Rank them from #1 (spiciest/most viral) down.
+- For each story, format strictly like this:
+  🔥 <b>#N: [Short Punchy Headline]</b> (<a href="URL">Source</a>)
+  🌶️ <i>Why it's spicy:</i> 1 crisp sentence on why fans are hyped, mad, or debating.
+  🎥 <i>YouTube Hook:</i> A clickable video/Short title idea.
+- Base every single fact and URL strictly on the headlines below. Never invent facts or links.
+
+Headlines:
+{chr(10).join(raw_news)}
+"""
+    return ask_gemini(prompt)
+
+
 def process_command(text: str, chat_id: str) -> None:
     parts = text.strip().split(maxsplit=1)
     cmd = parts[0].lower().split("@")[0]
@@ -386,11 +508,19 @@ def process_command(text: str, chat_id: str) -> None:
             status_msg = f"📰 <i>Fetching latest anime news{' for ' + html.escape(arg) if arg else ''}...</i>"
             send_telegram_message(status_msg, chat_id)
             send_telegram_message(handle_news(arg), chat_id)
+        elif cmd in ["/masala", "/spicy", "/viral", "/drama"]:
+            status_msg = f"🌶️ <i>Hunting for spicy &amp; viral anime news{' about ' + html.escape(arg) if arg else ''}...</i>"
+            send_telegram_message(status_msg, chat_id)
+            send_telegram_message(handle_masala(arg), chat_id)
         elif cmd in ["/trailers", "/pv"]:
             send_telegram_message("🎬 <i>Scanning feeds for new trailers &amp; PVs...</i>", chat_id)
             send_telegram_message(handle_trailers(), chat_id)
-        elif cmd in ["/airing", "/today"]:
-            send_telegram_message("📺 <i>Fetching currently airing anime schedule...</i>", chat_id)
+        elif cmd in ["/today", "/tomorrow"]:
+            day_arg = "tomorrow" if cmd == "/tomorrow" else arg
+            send_telegram_message("📅 <i>Fetching today's airing anime list...</i>", chat_id)
+            send_telegram_message(handle_today(day_arg), chat_id)
+        elif cmd == "/airing":
+            send_telegram_message("📺 <i>Fetching currently airing popular anime...</i>", chat_id)
             send_telegram_message(handle_airing(), chat_id)
         elif cmd == "/upcoming":
             send_telegram_message("⏳ <i>Fetching upcoming anime releases...</i>", chat_id)
@@ -404,8 +534,10 @@ def process_command(text: str, chat_id: str) -> None:
                 "Stay updated with breaking anime news, trailers, and airing schedules:\n"
                 "• /news or /update — Daily digest from ANN, MAL &amp; Crunchyroll\n"
                 "• /news <i>Anime Name</i> — Latest news &amp; status for a specific anime\n"
+                "• /masala <i>[optional topic]</i> — Spicy, controversial &amp; viral news + YouTube hooks\n"
                 "• /trailers (or /pv) — Newest trailers, PVs &amp; key visuals\n"
-                "• /airing — Currently airing anime &amp; next episode times\n"
+                "• /today (or /tomorrow) — Exact anime episodes airing today (IST)\n"
+                "• /airing — Top 20 currently airing popular anime\n"
                 "• /upcoming — Most anticipated upcoming anime releases\n"
                 "• /trending — Top trending anime right now"
             )
